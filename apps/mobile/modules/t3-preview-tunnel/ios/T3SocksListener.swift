@@ -217,10 +217,8 @@ private final class T3SocksConnection {
       case .connect(let name, let port, let consumed):
         // Pages often print `127.0.0.1`, so outside its own replies only URLs swap it.
         toPage = T3HostSwap(
-          T3Loopback.hostsByStandIn.map { standIn, host in
-            let prefix = host == "127.0.0.1" && name != standIn ? "//" : ""
-            return (from: prefix + host, to: prefix + standIn)
-          })
+          T3Loopback.hostsByStandIn.map { (from: $0.value, to: $0.key) },
+          addressOnlyInURLs: T3Loopback.hostsByStandIn[name] != "127.0.0.1")
         received.removeFirst(consumed)
         T3TunnelDiagnostics.shared.note { $0.asked += 1 }
         requestAccess { [weak self] url in
@@ -367,15 +365,17 @@ private func isDigit(_ byte: UInt8?) -> Bool { byte.map { (0x30...0x39).contains
 /// the Host header always arrives whole.
 struct T3HostSwap {
   private var swaps: [(from: [UInt8], to: [UInt8])]
-  // The swaps a byte comes first in, and second in, as one bit each. Checking both at once skips
-  // nearly every byte with a single branch that the CPU predicts well.
+  private let addressOnlyInURLs: Bool
+  // The swaps a byte comes first in, and second in, as one bit each. Checking both for four bytes
+  // at once skips nearly all of them with a single branch that the CPU predicts well.
   private var firsts = [UInt8](repeating: 0, count: 256)
   private var seconds = [UInt8](repeating: 0, count: 256)
   private(set) var isDecided = false
   private(set) var isEnabled = false
 
-  init(_ swaps: [(from: String, to: String)]) {
+  init(_ swaps: [(from: String, to: String)], addressOnlyInURLs: Bool = false) {
     self.swaps = swaps.map { (from: Array($0.from.utf8), to: Array($0.to.utf8)) }
+    self.addressOnlyInURLs = addressOnlyInURLs
     precondition(
       self.swaps.allSatisfy { $0.from.count == $0.to.count }, "a swap must keep message lengths")
     for (bit, swap) in self.swaps.enumerated() {
@@ -394,35 +394,86 @@ struct T3HostSwap {
   }
 
   func apply(_ data: Data) -> Data {
-    var bytes = [UInt8](data)
-    var index = 0
-    scan: while index + 1 < bytes.count {
-      guard firsts[Int(bytes[index])] & seconds[Int(bytes[index + 1])] != 0 else {
-        index += 1
-        continue
-      }
-      for (from, to) in swaps where bytes[index] == from[0] {
-        guard let end = matchEnd(of: from, to: to, in: bytes, at: index) else { continue }
-        // 127.0.0.1 is also part of 127.0.0.10, another address.
-        let before = index > 0 ? bytes[index - 1] : nil
-        let after = end < bytes.count ? bytes[end] : nil
-        if isDigit(from.last), isDigit(before) || isDigit(after) { continue }
-        for (old, new) in zip(from, to) {
-          // Only the escapes matched above lie between.
-          while bytes[index] != old { index += 1 }
-          bytes[index] = new
-          index += 1
+    var data = data
+    data.withUnsafeMutableBytes { apply(to: $0) }
+    return data
+  }
+
+  func apply(to bytes: UnsafeMutableRawBufferPointer) {
+    firsts.withUnsafeBufferPointer { firsts in
+      seconds.withUnsafeBufferPointer { seconds in
+        var index = 0
+        while index < bytes.count {
+          let next = index + 4
+          if next < bytes.count {
+            var found: UInt8 = 0
+            for place in index..<next {
+              found |= firsts[Int(bytes[place])] & seconds[Int(bytes[place + 1])]
+            }
+            if found == 0 {
+              index = next
+              continue
+            }
+          }
+          while index < min(next, bytes.count) {
+            index = swapOne(in: bytes, at: index) ?? index + 1
+          }
         }
-        continue scan
       }
-      index += 1
     }
-    return Data(bytes)
+  }
+
+  /// Returns the end of the string swapped at `start`, or nil if none was.
+  private func swapOne(in bytes: UnsafeMutableRawBufferPointer, at start: Int) -> Int? {
+    for (from, to) in swaps where bytes[start] == from[0] {
+      guard let end = matchEnd(of: from, to: to, in: bytes, at: start),
+        !isDigit(from.last) || isAddress(in: bytes, from: start, to: end)
+      else { continue }
+      var index = start
+      for (old, new) in zip(from, to) {
+        // Only the escapes matched above lie between.
+        while bytes[index] != old { index += 1 }
+        bytes[index] = new
+        index += 1
+      }
+      return end
+    }
+    return nil
+  }
+
+  /// 127.0.0.1 is also part of 127.0.0.10, ::ffff:127.0.0.1 and 127.0.0.1.nip.io, other addresses.
+  private func isAddress(
+    in bytes: UnsafeMutableRawBufferPointer, from start: Int, to end: Int
+  ) -> Bool {
+    let before = start > 0 ? bytes[start - 1] : nil
+    let after = end < bytes.count ? bytes[end] : nil
+    if isDigit(before) || before == UInt8(ascii: ":") { return false }
+    if isDigit(after) || after == UInt8(ascii: ".") { return false }
+    guard addressOnlyInURLs else { return true }
+    return slashStart(in: bytes, before: start).flatMap { slashStart(in: bytes, before: $0) } != nil
+  }
+
+  /// Where the slash that ends at `end` starts. JSON can hold one as `\/` or `\u002F`.
+  private func slashStart(in bytes: UnsafeMutableRawBufferPointer, before end: Int) -> Int? {
+    var start = end
+    if start > 0, bytes[start - 1] == UInt8(ascii: "/") {
+      start -= 1
+    } else if start > 5, bytes[(start - 5)..<(start - 1)].elementsEqual("u002".utf8),
+      bytes[start - 1] | 0x20 == UInt8(ascii: "f"), bytes[start - 6] == UInt8(ascii: "\\")
+    {
+      start -= 5
+    } else {
+      return nil
+    }
+    while start > 0, bytes[start - 1] == UInt8(ascii: "\\") { start -= 1 }
+    return start
   }
 
   /// Dots both names share can be escaped, as in the pattern `127\.0\.0\.1`, and again by JSON or
   /// a form. A page's check of its own host must match, and what it sends back must be unchanged.
-  private func matchEnd(of from: [UInt8], to: [UInt8], in bytes: [UInt8], at start: Int) -> Int? {
+  private func matchEnd(
+    of from: [UInt8], to: [UInt8], in bytes: UnsafeMutableRawBufferPointer, at start: Int
+  ) -> Int? {
     var place = start
     for index in from.indices {
       if from[index] == UInt8(ascii: "."), to[index] == from[index] {
@@ -434,9 +485,13 @@ struct T3HostSwap {
     return place
   }
 
-  private func escapeLength(in bytes: [UInt8], at place: Int) -> Int? {
-    if place < bytes.count, bytes[place] == UInt8(ascii: "\\") { return 1 }
-    return bytes[place...].starts(with: "%5C".utf8) ? 3 : nil
+  private func escapeLength(in bytes: UnsafeMutableRawBufferPointer, at place: Int) -> Int? {
+    guard place < bytes.count else { return nil }
+    switch bytes[place] {
+    case UInt8(ascii: "\\"): return 1
+    case UInt8(ascii: "%"): return bytes[place...].starts(with: "%5C".utf8) ? 3 : nil
+    default: return nil
+    }
   }
 }
 
@@ -449,28 +504,39 @@ struct T3FrameSwap {
 
   mutating func apply(_ data: Data, _ swap: T3HostSwap) -> Data {
     var data = data
-    var index = data.startIndex
-    while index < data.endIndex {
-      if remaining == 0 {
-        header.append(data[index])
-        index += 1
-        readHeader()
-        continue
+    data.withUnsafeMutableBytes { bytes in
+      var index = 0
+      while index < bytes.count {
+        if remaining == 0 {
+          header.append(bytes[index])
+          index += 1
+          readHeader()
+          continue
+        }
+        let end = index + min(bytes.count - index, remaining)
+        let payload = UnsafeMutableRawBufferPointer(rebasing: bytes[index..<end])
+        mask(payload)
+        swap.apply(to: payload)
+        mask(payload)
+        index = end
+        position += payload.count
+        remaining -= payload.count
       }
-      let part = index..<min(index + remaining, data.endIndex)
-      data.replaceSubrange(part, with: masked(swap.apply(masked(data[part]))))
-      index = part.upperBound
-      position += part.count
-      remaining -= part.count
     }
     return data
   }
 
-  /// Masking twice gives the payload back.
-  private func masked(_ payload: Data) -> Data {
-    var bytes = [UInt8](payload)
-    for index in bytes.indices { bytes[index] ^= key[(position + index) % 4] }
-    return Data(bytes)
+  /// Masking twice gives the bytes back.
+  private func mask(_ payload: UnsafeMutableRawBufferPointer) {
+    let mask = (0..<4).reduce(UInt32(0)) { $0 | UInt32(key[(position + $1) % 4]) << (8 * $1) }
+    let tail = payload.count & ~3
+    for offset in stride(from: 0, to: tail, by: 4) {
+      let word = payload.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+      payload.storeBytes(of: word ^ mask, toByteOffset: offset, as: UInt32.self)
+    }
+    for offset in tail..<payload.count {
+      payload[offset] ^= UInt8(truncatingIfNeeded: mask >> (8 * UInt32(offset % 4)))
+    }
   }
 
   private mutating func readHeader() {
